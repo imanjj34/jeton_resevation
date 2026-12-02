@@ -16,10 +16,12 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from html import escape
 from dataclasses import asdict, dataclass, field
-from typing import Optional
+from typing import Optional, Union
 
 import requests
 from bs4 import BeautifulSoup
+from lxml import html as lxml_html
+from lxml.etree import ParserError
 
 from config import cfg
 from ui import GRID_CSS, THEME_BUTTON, THEME_TOGGLE_JS, base_css, theme_boot
@@ -245,8 +247,9 @@ def _clean_text(el) -> Optional[str]:
     return t or None
 
 
-def parse_page(html: str) -> WeekMenu:
-    soup = BeautifulSoup(html, "lxml")
+def parse_page(page: Union[str, BeautifulSoup]) -> WeekMenu:
+    """page: متن HTML یا یک BeautifulSoup آماده (برای اینکه صفحه دوباره پارس نشود)."""
+    soup = page if isinstance(page, BeautifulSoup) else BeautifulSoup(page, "lxml")
     week = soup.find(id="cphMain_lblWeekDate")
     msg = soup.find(id="cphMain_alertBoxValue")
     credit = soup.find(id="cphMain_lblCreditValue")
@@ -329,16 +332,17 @@ def fetch_menu(session, week: str = "current", all_selves: bool = True, url: Opt
     if "txtUsernamePlain" in html:  # صفحه‌ی لاگین برگشته
         raise PermissionError("session لاگین نیست یا منقضی شده")
 
+    soup = BeautifulSoup(html, "lxml")  # هر صفحه فقط یک بار پارس می‌شود
     if week == "next":
         btn = f"ctl00$cphMain${WEEK_BUTTONS['next']}"
-        payload = _form_payload(BeautifulSoup(html, "lxml"))
+        payload = _form_payload(soup)
         html = _post(session, url, payload, **{f"{btn}.x": "1", f"{btn}.y": "1"})
+        soup = BeautifulSoup(html, "lxml")  # صفحه‌ی هفته‌ی بعد
 
-    menu = parse_page(html)
+    menu = parse_page(soup)
     if not all_selves or not menu.has_food:
         return menu
 
-    soup = BeautifulSoup(html, "lxml")
     payload = _form_payload(soup)  # یک بار؛ برای همه‌ی postbackها مشترک است
     dates = list(dict.fromkeys(d.date for m in menu.meals for d in m.days))
     jobs_by_date: dict[str, list] = {dt: [] for dt in dates}  # تاریخ -> [(meal, day, نام select سلف, سلف دیگر)]
@@ -379,6 +383,20 @@ def _clone_session(session):
     return s
 
 
+_tls = threading.local()
+
+
+def _thread_session(session):
+    """
+    یک session به ازای هر thread (و هر session مبدأ)؛ سلول‌هایی که در همان thread اجرا می‌شوند
+    از همان اتصال TLS دوباره استفاده می‌کنند، به‌جای اینکه برای هر سلول یک session و handshake تازه بسازند.
+    """
+    cached = getattr(_tls, "entry", None)
+    if cached is None or cached[0] is not session:
+        cached = _tls.entry = (session, _clone_session(session))
+    return cached[1]
+
+
 def _run_jobs_threads(session, url, payload, jobs_by_date, advance, max_threads: int = 0) -> None:
     """
     برای هر «وعده در هر روز» یک thread؛ همه با هم شروع می‌کنند تا تمام منو یک‌جا دریافت شود.
@@ -397,7 +415,7 @@ def _run_jobs_threads(session, url, payload, jobs_by_date, advance, max_threads:
             advance(n)
 
     def run_cell(date: str, jobs: list) -> None:
-        sess = _clone_session(session)
+        sess = _thread_session(session)
         try:
             for i, (meal, day, target, s) in enumerate(jobs):
                 if abort.is_set():
@@ -405,7 +423,7 @@ def _run_jobs_threads(session, url, payload, jobs_by_date, advance, max_threads:
                 if date in dead:
                     return safe_advance(len(jobs) - i)
                 html = _post(sess, url, payload, __EVENTTARGET=target, __EVENTARGUMENT="", **{target: s.id})
-                if not _apply_result(date, meal, day, s, html):
+                if not _apply_result(date, meal, day, s, html, target):
                     dead.add(date)
                     return safe_advance(len(jobs) - i)
                 safe_advance()
@@ -419,15 +437,55 @@ def _run_jobs_threads(session, url, payload, jobs_by_date, advance, max_threads:
             f.result()  # خطای thread را بالا می‌آورد
 
 
-def _apply_result(date: str, meal, day, s, html: str) -> bool:
-    """پاسخِ postback را در سلف s می‌گذارد. False یعنی روز در پاسخ سایت غیرفعال شده است."""
-    page = parse_page(html)
-    d2 = next((d for m in page.meals if m.key == meal.key for d in m.days if d.date == day.date), None)
-    if d2 is None or not d2.active:
+def _select_el(html: str, name: str):
+    """
+    فقط <select name="..."> مربوط به همین ردیف را از متن HTML جدا و با lxml پارس می‌کند (نه کل صفحه).
+    اگر پیدا نشد None برمی‌گرداند.
+    """
+    i = html.find(f'name="{name}"')
+    if i < 0:
+        return None
+    start = html.rfind("<select", 0, i)
+    if start < 0 or html.find("</select>", start, i) != -1:  # name داخل یک select نیست
+        return None
+    end = html.find("</select>", i)
+    if end < 0:
+        return None
+    try:
+        return lxml_html.fragment_fromstring(html[start:end + len("</select>")])
+    except (ParserError, ValueError):
+        return None
+
+
+def _foods_from_options(options) -> list[Food]:
+    """همان منطق ساخت Food در _parse_row، روی optionهای lxml."""
+    foods = []
+    for o in options:
+        value = o.get("value", "")
+        if value == PLACEHOLDER:
+            continue
+        text = o.text_content().strip()
+        fm = FOOD_RE.match(text)
+        foods.append(Food(value, fm["name"].strip() if fm else text,
+                          _int(fm["price"]) if fm else None, "selected" in o.attrib))
+    return foods
+
+
+def _apply_result(date: str, meal, day, s, html: str, target: str) -> bool:
+    """
+    پاسخِ postback را در سلف s می‌گذارد. target = نام select سلفِ همین ردیف.
+    False یعنی روز در پاسخ سایت غیرفعال شده است. فقط وقتی سلفِ انتخاب‌شده همان s باشد s.foods به‌روز می‌شود.
+    """
+    self_el = _select_el(html, target)
+    if self_el is None:
         return False
-    got = next((x for x in d2.selves if x.id == s.id and x.selected), None)
-    if got:
-        s.foods = got.foods
+    real = [o for o in self_el.iter("option") if o.get("value", "") != PLACEHOLDER]
+    if not real:  # هیچ سلفی نمانده = روز غیرفعال
+        return False
+    if any(o.get("value") == s.id and "selected" in o.attrib for o in real):
+        food_name = day.fields.get("food")
+        food_el = _select_el(html, food_name) if food_name else None
+        s.foods = _foods_from_options(food_el.iter("option") if food_el is not None else [])
     return True
 
 
@@ -436,7 +494,7 @@ def _run_jobs_sync(session, url, payload, jobs_by_date, advance) -> None:
     for date, jobs in jobs_by_date.items():
         for i, (meal, day, target, s) in enumerate(jobs):
             html = _post(session, url, payload, __EVENTTARGET=target, __EVENTARGUMENT="", **{target: s.id})
-            if not _apply_result(date, meal, day, s, html):
+            if not _apply_result(date, meal, day, s, html, target):
                 advance(len(jobs) - i)
                 break
             advance()
@@ -478,7 +536,7 @@ async def _run_jobs_async(session, url, payload, jobs_by_date, advance, concurre
                     return advance()
                 r = await client.post(url, data={**payload, "__EVENTTARGET": target, "__EVENTARGUMENT": "", target: s.id})
                 r.raise_for_status()
-            if not _apply_result(date, meal, day, s, r.text):
+            if not _apply_result(date, meal, day, s, r.text, target):
                 dead.add(date)
             advance()
 
